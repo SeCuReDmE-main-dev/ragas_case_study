@@ -32,6 +32,7 @@ result = await metric.ascore(
 
 print(result.value)
 print(result.reason)
+print(result.traces)
 ```
 
 Output:
@@ -42,6 +43,56 @@ Output:
     "indeterminacy": 0.7,
     "falsity": 0.6,
 }
+```
+
+## Optional Reference Evidence
+
+When a dataset includes expected answers or expected supporting context, you can provide them as supplemental evidence without changing the metric's default call shape:
+
+```python
+result = await metric.ascore(
+    user_input="Who wrote Hamlet?",
+    response="Hamlet was written by Shakespeare.",
+    retrieved_contexts=[
+        "Hamlet is a tragedy written by William Shakespeare."
+    ],
+    reference="William Shakespeare wrote Hamlet.",
+    reference_contexts=[
+        "Shakespeare authored Hamlet."
+    ],
+)
+```
+
+Retrieved contexts remain the primary source. `reference` and `reference_contexts` only add supplemental evidence when they are available.
+
+## Experiment Workflow Example
+
+The metric also fits naturally into the newer experiment workflow:
+
+```python
+from ragas import Dataset, experiment
+from ragas.metrics.collections import EvidenceTripletScore
+
+dataset = Dataset(name="rag_eval_dataset", backend="local/csv", root_dir=".")
+metric = EvidenceTripletScore(llm=llm)
+
+
+@experiment()
+async def evidence_experiment(row):
+    score = await metric.ascore(
+        user_input=row["question"],
+        response=row["response"],
+        retrieved_contexts=row["retrieved_contexts"],
+        reference=row.get("reference"),
+        reference_contexts=row.get("reference_contexts"),
+    )
+    return {
+        **row,
+        "truth": score.value["truth"],
+        "indeterminacy": score.value["indeterminacy"],
+        "falsity": score.value["falsity"],
+        "score_reason": score.reason,
+    }
 ```
 
 ## How To Interpret It

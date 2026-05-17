@@ -66,6 +66,8 @@ class EvidenceTripletScore(BaseMetric):
         user_input: str,
         response: str,
         retrieved_contexts: t.List[str],
+        reference: t.Optional[str] = None,
+        reference_contexts: t.Optional[t.List[str]] = None,
     ) -> MetricResult:
         """
         Calculate a neutrosophic evidence triplet.
@@ -74,17 +76,27 @@ class EvidenceTripletScore(BaseMetric):
             user_input: The question or input provided to the RAG system.
             response: The generated response to evaluate.
             retrieved_contexts: Context passages retrieved for the response.
+            reference: Optional expected answer used as supplemental evidence.
+            reference_contexts: Optional expected supporting contexts.
 
         Returns:
             MetricResult whose value is a dict with truth, indeterminacy, and
             falsity scores in [0.0, 1.0], and whose reason explains the scoring.
         """
-        self._validate_inputs(user_input, response, retrieved_contexts)
+        self._validate_inputs(
+            user_input=user_input,
+            response=response,
+            retrieved_contexts=retrieved_contexts,
+            reference=reference,
+            reference_contexts=reference_contexts,
+        )
 
         prompt_input = EvidenceTripletInput(
             user_input=user_input,
             response=response,
             retrieved_contexts=retrieved_contexts,
+            reference=reference,
+            reference_contexts=reference_contexts,
         )
         prompt_str = self.scoring_prompt.to_string(prompt_input)
         result: EvidenceTripletOutput = await self.llm.agenerate(
@@ -99,6 +111,15 @@ class EvidenceTripletScore(BaseMetric):
                 "falsity": float(result.falsity),
             },
             reason=result.reason,
+            traces={
+                "input": prompt_input.model_dump(),
+                "output": {
+                    "truth": float(result.truth),
+                    "indeterminacy": float(result.indeterminacy),
+                    "falsity": float(result.falsity),
+                    "reason": result.reason,
+                },
+            },
         )
 
     def _validate_inputs(
@@ -106,6 +127,8 @@ class EvidenceTripletScore(BaseMetric):
         user_input: str,
         response: str,
         retrieved_contexts: t.List[str],
+        reference: t.Optional[str] = None,
+        reference_contexts: t.Optional[t.List[str]] = None,
     ) -> None:
         if not isinstance(user_input, str) or not user_input.strip():
             raise ValueError("user_input is missing. Please add user_input.")
@@ -121,6 +144,23 @@ class EvidenceTripletScore(BaseMetric):
             raise ValueError(
                 "retrieved_contexts must contain at least one non-empty context."
             )
+        if reference is not None and (
+            not isinstance(reference, str) or not reference.strip()
+        ):
+            raise ValueError(
+                "reference must be a non-empty string when it is provided."
+            )
+        if reference_contexts is not None:
+            if not isinstance(reference_contexts, list):
+                raise ValueError("reference_contexts must be a list of strings.")
+            if not all(isinstance(context, str) for context in reference_contexts):
+                raise ValueError("reference_contexts must be a list of strings.")
+            if reference_contexts and not any(
+                context.strip() for context in reference_contexts
+            ):
+                raise ValueError(
+                    "reference_contexts must contain at least one non-empty context."
+                )
 
     def _validate_output(self, output: EvidenceTripletOutput) -> None:
         values = {

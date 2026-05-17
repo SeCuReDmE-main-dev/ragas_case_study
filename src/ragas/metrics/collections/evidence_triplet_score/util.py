@@ -15,6 +15,16 @@ class EvidenceTripletInput(BaseModel):
     retrieved_contexts: t.List[str] = Field(
         ..., description="Retrieved context passages used as evidence"
     )
+    reference: t.Optional[str] = Field(
+        default=None,
+        description="Optional expected answer used as supplemental evidence",
+    )
+    reference_contexts: t.Optional[t.List[str]] = Field(
+        default=None,
+        description=(
+            "Optional expected supporting contexts used as supplemental evidence"
+        ),
+    )
 
 
 class EvidenceTripletOutput(BaseModel):
@@ -57,16 +67,17 @@ class EvidenceTripletPrompt(BasePrompt[EvidenceTripletInput, EvidenceTripletOutp
 Return a neutrosophic evidence triplet with three independent scores in [0.0, 1.0].
 
 Definitions:
-- truth: retrieved contexts support the generated response.
-- indeterminacy: retrieved contexts are missing, incomplete, ambiguous, pending, stale, or insufficient for judging the response.
-- falsity: retrieved contexts contradict the response or show that important response claims are unsupported.
+- truth: retrieved contexts or optional reference evidence support the generated response.
+- indeterminacy: available evidence is missing, incomplete, ambiguous, pending, stale, or insufficient for judging the response.
+- falsity: retrieved contexts or optional reference evidence contradict the response or show that important response claims are unsupported.
 
 Important:
 - The three scores are independent. Do not force them to sum to 1.
-- Use high indeterminacy when the contexts do not provide enough evidence.
-- Use high falsity when the contexts contradict the response.
-- Use high truth only when the response is supported by the contexts.
-- Base the evaluation only on the provided contexts.
+- Retrieved contexts are the primary evidence source.
+- Use optional reference and reference_contexts only as supplemental evidence when they are provided.
+- Use high indeterminacy when the available evidence does not provide enough support for judgment.
+- Use high falsity when the evidence contradicts the response.
+- Use high truth only when the response is supported by the evidence.
 Return JSON with truth, indeterminacy, falsity, and reason."""
 
     examples = [
@@ -77,6 +88,7 @@ Return JSON with truth, indeterminacy, falsity, and reason."""
                 retrieved_contexts=[
                     "Albert Einstein was born in Ulm, Germany on March 14, 1879."
                 ],
+                reference="Albert Einstein was born in Ulm, Germany.",
             ),
             EvidenceTripletOutput(
                 truth=0.95,
@@ -93,6 +105,7 @@ Return JSON with truth, indeterminacy, falsity, and reason."""
                     "Network routing errors were detected during the outage window.",
                     "Root cause analysis is still pending.",
                 ],
+                reference="The root cause remains under investigation.",
             ),
             EvidenceTripletOutput(
                 truth=0.15,

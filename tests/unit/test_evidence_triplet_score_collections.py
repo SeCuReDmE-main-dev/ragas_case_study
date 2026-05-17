@@ -15,20 +15,38 @@ class MockInstructorLLM(InstructorBaseRagasLLM):
     """Mock implementation of InstructorBaseRagasLLM for testing."""
 
     def __init__(self):
-        self.agenerate = AsyncMock()
-        self.generate = MagicMock()
+        self._agenerate_mock = AsyncMock()
+        self._generate_mock = MagicMock()
+
+    @property
+    def agenerate_mock(self) -> AsyncMock:
+        return self._agenerate_mock
 
     def generate(self, prompt, response_model):
-        return self.generate(prompt, response_model)
+        return self._generate_mock(prompt, response_model)
 
     async def agenerate(self, prompt, response_model):
-        return await self.agenerate(prompt, response_model)
+        return await self._agenerate_mock(prompt, response_model)
 
 
 @pytest.fixture
 def mock_llm():
     """Fixture providing a mock LLM."""
     return MockInstructorLLM()
+
+
+def make_output(
+    truth: float = 0.5,
+    indeterminacy: float = 0.3,
+    falsity: float = 0.2,
+    reason: str = "Evidence state evaluated.",
+) -> EvidenceTripletOutput:
+    return EvidenceTripletOutput(
+        truth=truth,
+        indeterminacy=indeterminacy,
+        falsity=falsity,
+        reason=reason,
+    )
 
 
 class TestEvidenceTripletScoreCollections:
@@ -44,7 +62,7 @@ class TestEvidenceTripletScoreCollections:
 
     @pytest.mark.asyncio
     async def test_supported_response_has_high_truth(self, mock_llm):
-        mock_llm.agenerate.return_value = EvidenceTripletOutput(
+        mock_llm.agenerate_mock.return_value = make_output(
             truth=0.95,
             indeterminacy=0.05,
             falsity=0.0,
@@ -65,10 +83,14 @@ class TestEvidenceTripletScoreCollections:
         }
         assert result.reason is not None
         assert "supports" in result.reason
+        assert result.traces is not None
+        assert set(result.traces) == {"input", "output"}
+        assert result.traces["input"]["reference"] is None
+        assert result.traces["input"]["reference_contexts"] is None
 
     @pytest.mark.asyncio
     async def test_insufficient_context_has_high_indeterminacy(self, mock_llm):
-        mock_llm.agenerate.return_value = EvidenceTripletOutput(
+        mock_llm.agenerate_mock.return_value = make_output(
             truth=0.2,
             indeterminacy=0.85,
             falsity=0.1,
@@ -89,7 +111,7 @@ class TestEvidenceTripletScoreCollections:
 
     @pytest.mark.asyncio
     async def test_contradictory_context_has_high_falsity(self, mock_llm):
-        mock_llm.agenerate.return_value = EvidenceTripletOutput(
+        mock_llm.agenerate_mock.return_value = make_output(
             truth=0.1,
             indeterminacy=0.25,
             falsity=0.9,
@@ -113,7 +135,7 @@ class TestEvidenceTripletScoreCollections:
 
     @pytest.mark.asyncio
     async def test_mixed_evidence_preserves_independent_scores(self, mock_llm):
-        mock_llm.agenerate.return_value = EvidenceTripletOutput(
+        mock_llm.agenerate_mock.return_value = make_output(
             truth=0.7,
             indeterminacy=0.6,
             falsity=0.4,
@@ -135,6 +157,94 @@ class TestEvidenceTripletScoreCollections:
             "indeterminacy": 0.6,
             "falsity": 0.4,
         }
+
+    @pytest.mark.asyncio
+    async def test_optional_reference_inputs_are_passed_to_prompt(self, mock_llm):
+        mock_llm.agenerate_mock.return_value = make_output(
+            truth=0.8,
+            indeterminacy=0.2,
+            falsity=0.1,
+            reason="Retrieved context supports the answer and reference reinforces it.",
+        )
+
+        metric = EvidenceTripletScore(llm=mock_llm)
+        result = await metric.ascore(
+            user_input="Who wrote Hamlet?",
+            response="Hamlet was written by Shakespeare.",
+            retrieved_contexts=["Hamlet is a tragedy written by William Shakespeare."],
+            reference="William Shakespeare wrote Hamlet.",
+            reference_contexts=["Shakespeare authored Hamlet."],
+        )
+
+        prompt_str, response_model = mock_llm.agenerate_mock.await_args.args
+
+        assert response_model is EvidenceTripletOutput
+        assert "William Shakespeare wrote Hamlet." in prompt_str
+        assert "Shakespeare authored Hamlet." in prompt_str
+        assert result.traces is not None
+        assert (
+            result.traces["input"]["reference"] == "William Shakespeare wrote Hamlet."
+        )
+        assert result.traces["input"]["reference_contexts"] == [
+            "Shakespeare authored Hamlet."
+        ]
+        assert result.traces["output"] == {
+            "truth": 0.8,
+            "indeterminacy": 0.2,
+            "falsity": 0.1,
+            "reason": "Retrieved context supports the answer and reference reinforces it.",
+        }
+
+    @pytest.mark.asyncio
+    async def test_abatch_score_preserves_order_and_trace_shape(self, mock_llm):
+        mock_llm.agenerate_mock.side_effect = [
+            make_output(
+                truth=0.9,
+                indeterminacy=0.1,
+                falsity=0.0,
+                reason="Fully supported.",
+            ),
+            make_output(
+                truth=0.25,
+                indeterminacy=0.7,
+                falsity=0.35,
+                reason="Evidence remains incomplete.",
+            ),
+        ]
+
+        metric = EvidenceTripletScore(llm=mock_llm)
+        results = await metric.abatch_score(
+            [
+                {
+                    "user_input": "Where was Einstein born?",
+                    "response": "Einstein was born in Ulm, Germany.",
+                    "retrieved_contexts": [
+                        "Albert Einstein was born in Ulm, Germany on March 14, 1879."
+                    ],
+                },
+                {
+                    "user_input": "What caused the outage?",
+                    "response": "The outage was caused by a database failover.",
+                    "retrieved_contexts": ["Root cause analysis is still pending."],
+                    "reference": "The root cause is still under investigation.",
+                    "reference_contexts": [
+                        "The incident review did not confirm the final cause."
+                    ],
+                },
+            ]
+        )
+
+        assert len(results) == 2
+        assert results[0].value["truth"] == 0.9
+        assert results[1].value["indeterminacy"] == 0.7
+        assert results[0].traces is not None
+        assert results[1].traces is not None
+        assert set(results[0].traces) == {"input", "output"}
+        assert set(results[1].traces) == {"input", "output"}
+        assert results[1].traces["input"]["reference"] == (
+            "The root cause is still under investigation."
+        )
+        assert mock_llm.agenerate_mock.await_count == 2
 
     @pytest.mark.asyncio
     async def test_missing_user_input_raises_value_error(self, mock_llm):
@@ -182,7 +292,7 @@ class TestEvidenceTripletScoreCollections:
 
     @pytest.mark.asyncio
     async def test_invalid_output_reason_raises_value_error(self, mock_llm):
-        mock_llm.agenerate.return_value = EvidenceTripletOutput(
+        mock_llm.agenerate_mock.return_value = make_output(
             truth=0.4,
             indeterminacy=0.5,
             falsity=0.6,
@@ -196,4 +306,31 @@ class TestEvidenceTripletScoreCollections:
                 user_input="Question?",
                 response="A response.",
                 retrieved_contexts=["Context."],
+            )
+
+    @pytest.mark.asyncio
+    async def test_blank_reference_raises_value_error(self, mock_llm):
+        metric = EvidenceTripletScore(llm=mock_llm)
+
+        with pytest.raises(ValueError, match="reference must be a non-empty string"):
+            await metric.ascore(
+                user_input="Question?",
+                response="A response.",
+                retrieved_contexts=["Context."],
+                reference=" ",
+            )
+
+    @pytest.mark.asyncio
+    async def test_blank_reference_contexts_raise_value_error(self, mock_llm):
+        metric = EvidenceTripletScore(llm=mock_llm)
+
+        with pytest.raises(
+            ValueError,
+            match="reference_contexts must contain at least one non-empty context",
+        ):
+            await metric.ascore(
+                user_input="Question?",
+                response="A response.",
+                retrieved_contexts=["Context."],
+                reference_contexts=["  "],
             )
