@@ -1,5 +1,6 @@
 """Tests for EvidenceTripletScore metric (collections implementation)."""
 
+import typing as t
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -7,8 +8,10 @@ import pytest
 from ragas.llms.base import InstructorBaseRagasLLM
 from ragas.metrics.collections import EvidenceTripletScore, NeutrosophicEvidenceTriplet
 from ragas.metrics.collections.evidence_triplet_score.util import (
+    ClaimEvidenceTripletOutput,
     EvidenceTripletOutput,
 )
+from ragas.metrics.collections.factual_correctness.util import ClaimDecompositionOutput
 
 
 class MockInstructorLLM(InstructorBaseRagasLLM):
@@ -59,6 +62,13 @@ class TestEvidenceTripletScoreCollections:
     def test_neutrosophic_alias_default_name(self, mock_llm):
         metric = NeutrosophicEvidenceTriplet(llm=mock_llm)
         assert metric.name == "neutrosophic_evidence_triplet"
+
+    def test_invalid_analysis_mode_raises_value_error(self, mock_llm):
+        invalid_mode = t.cast(t.Any, "invalid")
+        with pytest.raises(
+            ValueError, match="analysis_mode must be 'holistic' or 'claim_aware'"
+        ):
+            EvidenceTripletScore(llm=mock_llm, analysis_mode=invalid_mode)
 
     @pytest.mark.asyncio
     async def test_supported_response_has_high_truth(self, mock_llm):
@@ -157,6 +167,119 @@ class TestEvidenceTripletScoreCollections:
             "indeterminacy": 0.6,
             "falsity": 0.4,
         }
+
+    @pytest.mark.asyncio
+    async def test_claim_aware_mode_aggregates_per_claim_results(self, mock_llm):
+        mock_llm.agenerate_mock.side_effect = [
+            ClaimDecompositionOutput(
+                claims=[
+                    "The outage involved network routing errors.",
+                    "The outage was caused by a database failover.",
+                ]
+            ),
+            ClaimEvidenceTripletOutput(
+                claim="The outage involved network routing errors.",
+                truth=0.9,
+                indeterminacy=0.1,
+                falsity=0.0,
+                reason="Retrieved context directly supports the network claim.",
+            ),
+            ClaimEvidenceTripletOutput(
+                claim="The outage was caused by a database failover.",
+                truth=0.1,
+                indeterminacy=0.7,
+                falsity=0.8,
+                reason="Available evidence is unresolved and partly contradictory.",
+            ),
+        ]
+
+        metric = EvidenceTripletScore(llm=mock_llm, analysis_mode="claim_aware")
+        result = await metric.ascore(
+            user_input="What caused the outage?",
+            response="The outage involved network routing errors and a database failover.",
+            retrieved_contexts=[
+                "Network routing errors were detected during the outage window.",
+                "Root cause analysis is still pending.",
+            ],
+            reference="The root cause remains under investigation.",
+        )
+
+        assert result.value == {
+            "truth": 0.5,
+            "indeterminacy": 0.4,
+            "falsity": 0.4,
+        }
+        assert result.reason == "Claim-aware aggregation across 2 claims."
+        assert result.traces is not None
+        assert result.traces["output"]["analysis_mode"] == "claim_aware"
+        assert result.traces["output"]["aggregation"] == "mean"
+        assert len(result.traces["output"]["claims"]) == 2
+        assert (
+            result.traces["output"]["claims"][1]["claim"]
+            == "The outage was caused by a database failover."
+        )
+
+    @pytest.mark.asyncio
+    async def test_claim_aware_mode_uses_optional_reference_inputs(self, mock_llm):
+        mock_llm.agenerate_mock.side_effect = [
+            ClaimDecompositionOutput(claims=["Hamlet was written by Shakespeare."]),
+            ClaimEvidenceTripletOutput(
+                claim="Hamlet was written by Shakespeare.",
+                truth=0.95,
+                indeterminacy=0.05,
+                falsity=0.0,
+                reason="Retrieved context and reference support the claim.",
+            ),
+        ]
+
+        metric = EvidenceTripletScore(llm=mock_llm, analysis_mode="claim_aware")
+        result = await metric.ascore(
+            user_input="Who wrote Hamlet?",
+            response="Hamlet was written by Shakespeare.",
+            retrieved_contexts=["Hamlet is a tragedy written by William Shakespeare."],
+            reference="William Shakespeare wrote Hamlet.",
+            reference_contexts=["Shakespeare authored Hamlet."],
+        )
+
+        prompt_str, response_model = mock_llm.agenerate_mock.await_args_list[1].args
+
+        assert response_model is ClaimEvidenceTripletOutput
+        assert "William Shakespeare wrote Hamlet." in prompt_str
+        assert "Shakespeare authored Hamlet." in prompt_str
+        assert result.traces is not None
+        assert result.traces["output"]["analysis_mode"] == "claim_aware"
+        assert result.value["truth"] == 0.95
+
+    @pytest.mark.asyncio
+    async def test_claim_aware_mode_falls_back_to_holistic_when_no_claims(
+        self, mock_llm
+    ):
+        mock_llm.agenerate_mock.side_effect = [
+            ClaimDecompositionOutput(claims=[]),
+            make_output(
+                truth=0.3,
+                indeterminacy=0.6,
+                falsity=0.4,
+                reason="Holistic fallback judged the unresolved evidence state.",
+            ),
+        ]
+
+        metric = EvidenceTripletScore(llm=mock_llm, analysis_mode="claim_aware")
+        result = await metric.ascore(
+            user_input="What caused the outage?",
+            response="The outage was caused by a database failover.",
+            retrieved_contexts=["Root cause analysis is still pending."],
+        )
+
+        assert result.value == {
+            "truth": 0.3,
+            "indeterminacy": 0.6,
+            "falsity": 0.4,
+        }
+        assert result.traces is not None
+        assert result.traces["output"]["analysis_mode"] == "claim_aware"
+        assert result.traces["output"]["fallback"] == "holistic_no_claims"
+        assert result.traces["output"]["claims"] == []
 
     @pytest.mark.asyncio
     async def test_optional_reference_inputs_are_passed_to_prompt(self, mock_llm):
